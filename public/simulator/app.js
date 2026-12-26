@@ -17,12 +17,13 @@ import { BOARD_PART } from "./board/launchpad.js";
 import { CATALOG, COMMON_KINDS, ENCODER_DETENTS, ENCODER_QUARTERS, JOYSTICK_AXES, KEYPAD_KEYS, LED_COLORS, LIBRARY, LIBRARY_CATEGORIES, LUX_LIMITS, RESISTOR_VALUES, STICK_WAYS, TMP36_LIMITS, dipStates, encoderContacts, formatLux, formatOhms, motorText, parseOhms, resistorBands, stickPosition } from "./workspace/parts.js";
 import { Workspace } from "./workspace/canvas.js";
 import { History, WIRE_COLORS, commands, createDiagram, findPart, parseDiagram, serializeDiagram, splitEndpoint } from "./workspace/diagram.js";
-import { NO_RESISTOR, buildNets, compileBuzzers, compileChannels, compileDrives, compileLights, compileServos, evaluateCircuit } from "./workspace/netlist.js";
+import { NO_RESISTOR, buildNets, compileBuzzers, compileChannels, compileDistanceSensors, compileDrives, compileLights, compileServos, evaluateCircuit } from "./workspace/netlist.js";
 import { litShares, seenBrightness } from "./workspace/brightness.js";
 import { LogicCapture } from "./workspace/logic-capture.js";
 import { LogicView, formatSpan } from "./workspace/logic-view.js";
 import { MotorMotion } from "./workspace/motor.js";
 import { ServoMotion, describeServo } from "./workspace/servo.js";
+import { SONAR, describeDistanceSensor, distanceOf, formatDistance } from "./workspace/distance-sensor.js";
 import { BuzzerTones, describeBuzzer } from "./workspace/buzzer.js";
 import { BuzzerSound, DEFAULT_VOLUME } from "./buzzer-sound.js";
 import { Persistence, SEEN_SHARE } from "./workspace/multiplex.js";
@@ -257,6 +258,11 @@ const state = {
   lcds: new Map(),
   /** Whether the simulator has I2C0 (the browser edition), and the devices on its bus that it was told (JSON). */
   i2c: { supported: false, applied: "[]" },
+  /**
+   * Whether the simulator has distance sensors (the browser edition), those it was told (JSON), what is wrong at a wire of
+   * each (id -> problem or null), and the last event of each result in this run (id -> { measured, short, early }).
+   */
+  distance: { supported: false, applied: "[]", problems: {}, reports: new Map() },
   /** Last analog evaluation (potentiometers, joysticks, sensors) and the voltages applied to the simulator. */
   analog: { pots: {}, supplies: {}, inputs: {}, errors: [], notes: [] },
   appliedAnalog: new Map(),
@@ -1177,6 +1183,9 @@ const workspace = new Workspace(elements.canvas, elements.tooltip, {
       const now = servoNow(part.id);
       return { servo: now && { ...describeServo(now), angle: lessMotion.matches ? now.target ?? now.angle : now.angle } };
     }
+    if (definition.kind === "distance-sensor") {
+      return { sonar: distanceNowInWords(part) };
+    }
     if (definition.kind === "pushbutton") {
       return { pressed: state.pressed.has(part.id) };
     }
@@ -1296,6 +1305,10 @@ const workspace = new Workspace(elements.canvas, elements.tooltip, {
     if (definition.kind === "servo") {
       lines[0] = "Turns to the angle that the pulse on PWM sets (no load)";
       lines.push(...describeServo(servoNow(part.id)).lines);
+    }
+    if (definition.kind === "distance-sensor") {
+      lines[0] = "It times an echo: 58 µs for each cm";
+      lines.push(...distanceNowInWords(part).lines);
     }
     if (definition.kind === "h-bridge") {
       lines[0] = "Half-H driver outputs by the data sheet's truth table";
@@ -1531,6 +1544,7 @@ function reevaluateCircuit() {
   syncAnalogInputs();
   syncPinLinks();
   syncI2cDevices();
+  syncDistanceSensors();
   return driven;
 }
 
@@ -1593,8 +1607,10 @@ const analogSender = new LatestSender(async ([body, what]) => {
   }
 });
 
-function sendAnalog(body) {
-  const change = [body, `Analog input ${JSON.stringify(body)}`];
+const sendAnalog = (body) => sendPaced(body, `Analog input ${JSON.stringify(body)}`);
+
+function sendPaced(body, what) {
+  const change = [body, what];
   state.session.inputs.set(inputKey(body), change); // the newest, also for a reconnect while it waits
   analogSender.push(inputKey(body), change);
 }
@@ -1670,6 +1686,45 @@ function syncI2cDevices() {
     }
     await sendChange({ i2c: devices }, "I2C devices");
   });
+}
+
+/** The circuit's distance sensors, for the engine (Machine.setDistanceSensors), each at the distance where its slider is now. */
+function distanceSensors() {
+  const sensors = compileDistanceSensors(history.diagram, CATALOG, circuitInputs());
+  state.distance.problems = Object.fromEntries(sensors.map(({ id, problem }) => [id, problem]));
+  return sensors.map(({ id, trig, echo, powered }) => ({ id, trig, echo, powered, cm: distanceNow(findPart(history.diagram, id)) }));
+}
+
+/** A sensor's distance in cm, also while its slider is dragged; null with nothing in range. */
+function distanceNow(part) {
+  const cm = distanceOf(part);
+  return cm !== null && state.turningSensor?.id === part.id ? state.turningSensor.value : cm;
+}
+
+/** Sends the distance sensors when their wiring, power or distance changes: at most 20 times a second, the last one stays. */
+function syncDistanceSensors() {
+  if (!state.distance.supported) {
+    return;
+  }
+  const sensors = distanceSensors();
+  const wanted = JSON.stringify(sensors);
+  if (!simulationLive() || !state.session.id || wanted === state.distance.applied) {
+    return;
+  }
+  state.distance.applied = wanted;
+  sendPaced({ distance: sensors }, "Distance sensors");
+}
+
+/** What a distance sensor does now, in words (describeDistanceSensor()). */
+function distanceNowInWords(part) {
+  if (!state.distance.supported) {
+    return { mode: "idle", text: formatDistance(distanceNow(part)), lines: ["This edition has no distance sensor: nothing is measured. Use the browser edition for this part."] };
+  }
+  return describeDistanceSensor(distanceNow(part), simulationLive() ? {
+    problem: state.distance.problems[part.id] ?? null,
+    reports: state.distance.reports.get(part.id) ?? {},
+    atNs: Number(state.board.virtualTimeNs),
+  } : null);
 }
 
 /** What to know about an I2C LCD: where it answers and what it received, or what is wrong with its wiring. */
@@ -1986,6 +2041,7 @@ function updateWiringCheck() {
     evidence: state.evidence,
     lcd: lcd ? { ...lcd.snapshot(), rewired: lcd.rewired } : null,
     i2c: state.i2c.supported,
+    distance: state.distance.supported ? state.distance.reports.get(check.id) ?? {} : null,
   });
   const shown = JSON.stringify(result);
   if (shown === check.shown) {
@@ -2142,7 +2198,7 @@ function renderSelectionPanel() {
   const MODEL_LABELS = {
     board: "simulated (browser engine)", potentiometer: "simulated (analog)", lcd1602: "simulated (HD44780)", "lcd1602-i2c": "simulated (PCF8574 + HD44780)", breadboard: "simulated (connections)",
     "h-bridge": "simulated (truth table)", "dc-motor": "simulated (average voltage)", servo: "simulated (pulse length)", buzzer: "simulated (tone)",
-    ldr: "simulated (analog)", tmp36: "simulated (analog)", joystick: "simulated (analog + button)", encoder: "simulated (contacts + button)", keypad: "simulated (key matrix)", "dip-switch": "simulated (switches)",
+    ldr: "simulated (analog)", tmp36: "simulated (analog)", joystick: "simulated (analog + button)", encoder: "simulated (contacts + button)", keypad: "simulated (key matrix)", "distance-sensor": "simulated (echo time)", "dip-switch": "simulated (switches)",
   };
   chip.textContent = MODEL_LABELS[definition.kind] ?? (definition.status === "simulated" ? "simulated (logic level)" : "editor only");
   chip.dataset.status = definition.kind === "board" ? "simulated" : definition.status;
@@ -2188,6 +2244,8 @@ function renderSelectionPanel() {
     panel.append(encoderControl(part));
   } else if (definition.kind === "ldr" || definition.kind === "tmp36") {
     panel.append(sensorControl(part, SENSOR_CONTROLS[definition.kind]));
+  } else if (definition.kind === "distance-sensor") {
+    panel.append(distanceControl(part));
   } else if (definition.kind === "keypad") {
     panel.append(keypadControl(part));
   } else if (["dc-motor", "h-bridge", "servo"].includes(definition.kind)) {
@@ -2466,6 +2524,17 @@ const SENSOR_CONTROLS = {
   },
 };
 
+/** The slider of a distance sensor. */
+const DISTANCE_CONTROL = {
+  attr: "distance", id: "distance", label: "Distance", unit: "cm",
+  min: SONAR.minCm, max: SONAR.maxCm,
+  toSlider: (cm) => Math.min(SONAR.maxCm, Math.max(SONAR.minCm, cm)),
+  fromSlider: (step) => step,
+  format: formatDistance,
+  fallback: SONAR.defaultCm,
+  readout: () => "",
+};
+
 const storedSensorValue = (part, spec) => {
   const value = Number(part.attrs?.[spec.attr] ?? spec.fallback);
   return Number.isFinite(value) ? value : spec.fallback;
@@ -2523,6 +2592,10 @@ function sensorControl(part, spec) {
     const value = state.turningSensor?.id === part.id ? state.turningSensor.value : storedSensorValue(current, spec);
     slider.value = String(spec.toSlider(value));
     shown.textContent = spec.format(value);
+    if (spec.readout) {
+      readout.textContent = spec.readout(current);
+      return;
+    }
     const sensor = state.analog.sensors?.[part.id];
     // A photoresistor's reason names the pins already ("2 kΩ at 100 lux → PE3 2.751 V").
     readout.textContent = !sensor ? "" : sensor.kind === "tmp36" && sensor.pins.length ? `${sensor.reason} → ${sensor.pins.join(", ")}` : sensor.reason;
@@ -2530,7 +2603,35 @@ function sensorControl(part, spec) {
   slider.addEventListener("input", () => turnSensor(part.id, spec, spec.fromSlider(Number(slider.value))));
   slider.addEventListener("change", () => releaseSensor(part.id, spec, spec.fromSlider(Number(slider.value))));
   label.append(slider, shown);
-  wrapper.append(label, readout, hint);
+  wrapper.append(label, readout, ...(spec.hint ? [hint] : []));
+  refreshPartControls();
+  return wrapper;
+}
+
+/** A distance sensor's slider, the box for nothing in range, and what the sensor does now. */
+function distanceControl(part) {
+  const wrapper = sensorControl(part, DISTANCE_CONTROL);
+  const showSlider = refreshPartControls;
+  const slider = wrapper.querySelector("input");
+  const label = document.createElement("label");
+  label.className = "check-line";
+  const box = document.createElement("input");
+  box.type = "checkbox";
+  box.id = "distanceNothing";
+  label.append(box, "Nothing in range");
+  box.addEventListener("change", () => workspace.execute(commands.setAttr(part.id, "nothing", findPart(history.diagram, part.id)?.attrs.nothing, box.checked ? true : undefined)));
+  const live = liveLines("distanceState", part, () => distanceNowInWords(findPart(history.diagram, part.id) ?? part).lines);
+  const showLines = refreshPartControls;
+  refreshPartControls = () => {
+    showSlider();
+    const current = findPart(history.diagram, part.id);
+    if (current) {
+      box.checked = distanceOf(current) === null;
+      slider.disabled = box.checked;
+      showLines();
+    }
+  };
+  wrapper.querySelector(".component-live").replaceWith(label, live);
   refreshPartControls();
   return wrapper;
 }
@@ -3762,6 +3863,7 @@ async function startSession() {
   state.appliedDrives.clear();
   state.appliedLinks = "[]";
   state.appliedAnalog.clear();
+  state.distance.reports.clear();
   state.encoders.clear(); // at a detent, the contacts open
   analogSender.clear();
   switchesSent = Promise.resolve(); // never wait for an unanswered request of an earlier run
@@ -3796,11 +3898,13 @@ async function startSession() {
     state.appliedLinks = JSON.stringify(links);
     const i2c = state.i2c.supported ? i2cDevices() : [];
     state.i2c.applied = JSON.stringify(i2c);
+    const distance = state.distance.supported ? distanceSensors() : [];
+    state.distance.applied = JSON.stringify(distance);
     const analog = { ...state.analog.inputs };
     for (const [gpio, volts] of Object.entries(analog)) {
       state.appliedAnalog.set(gpio, volts);
     }
-    const inputs = { drives, ...(links.length ? { links } : {}), ...(i2c.length ? { i2c } : {}), analog, temperature: state.dieCelsius, ...(state.serial.supported ? { serial: { baud: state.serial.baud } } : {}) };
+    const inputs = { drives, ...(links.length ? { links } : {}), ...(i2c.length ? { i2c } : {}), ...(distance.length ? { distance } : {}), analog, temperature: state.dieCelsius, ...(state.serial.supported ? { serial: { baud: state.serial.baud } } : {}) };
     const { sessionId } = await api("/api/sessions", { body: { buildId: state.build.id, autoRun: true, inputs } });
     session.id = sessionId;
     state.registers = null;
@@ -3904,7 +4008,7 @@ function drivePin(pin, level) {
 }
 
 /** What an input change is about: its newest value replaces the one before. */
-const inputKey = (body) => body.input ?? body.pin ?? body.analog ?? (body.links !== undefined ? "links" : body.i2c !== undefined ? "i2c" : "temperature");
+const inputKey = (body) => body.input ?? body.pin ?? body.analog ?? (body.links !== undefined ? "links" : body.i2c !== undefined ? "i2c" : body.distance !== undefined ? "distance" : "temperature");
 
 /**
  * Sends a change of one input (a switch, a driven pin, a voltage, the
@@ -4230,6 +4334,9 @@ function handleMessage(sessionId, message) {
       }
       capture.changed(at, state.board.pins, event.skipped ? { pin: event.pin.pinId, count: event.skipped } : null);
     }
+    if (event.type === "distance-sensor") {
+      state.distance.reports.set(event.partId, { ...state.distance.reports.get(event.partId), [event.result]: event });
+    }
     feedLcds(event);
     state.evidence.handleEvent(event);
     if (event.type === "uart-output") {
@@ -4525,8 +4632,9 @@ async function initialize() {
     const { toolchain } = health;
     enableSerial(health.serialTerminal);
     state.i2c.supported = Boolean(health.i2c?.ports?.includes("I2C0"));
-    if (state.i2c.supported) {
-      renderLibrary(); // now with the parts on the I2C bus
+    state.distance.supported = Boolean(health.distanceSensors);
+    if (state.i2c.supported || state.distance.supported) {
+      renderLibrary(); // now with the parts that only this edition has
     }
     // Short enough to keep the notice on one line; the full version string is in the tooltip.
     elements.toolchainInfo.textContent = ` ${toolchain.offline}`;

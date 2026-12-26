@@ -10,6 +10,7 @@
 import { ANALOG_INPUTS, ANALOG_LIMITS, BOARD_INPUTS, MAX_LINK_GROUPS, areCircuitChanges } from "../board-state.js";
 import { GATES, gpioSetupReads, registerReads, registerRows } from "../registers.js";
 import { MAX_WATCHED, decodeVariable, wordsOf } from "../watch.js";
+import { SONAR } from "../workspace/distance-sensor.js";
 import { compileProject } from "./cc/index.js";
 import { createLibrary } from "./libc.js";
 import { CpuFault, Machine } from "./machine.js";
@@ -28,6 +29,7 @@ const TELL_EVERY_MS = 50;
 const PANEL_SAMPLE_MS = 250;
 /** One device per 7-bit address at most. */
 const MAX_I2C_DEVICES = 128;
+const MAX_DISTANCE_SENSORS = 32;
 
 export class OfflineEngine {
   /**
@@ -68,6 +70,7 @@ export class OfflineEngine {
           isolation: "Runs in this browser tab: the code is compiled and executed here and never uploaded.",
           serialTerminal: { ports: ["UART0"] },
           i2c: { ports: ["I2C0"] },
+          distanceSensors: true,
           toolchain: { gcc: null, renodePinned: null, offline: `TM4C123 browser engine ${ENGINE_VERSION}` },
         },
       };
@@ -157,6 +160,8 @@ export class OfflineEngine {
           session.pinLinks(body.links);
         } else if (body.i2c !== undefined) {
           session.i2cDevices(body.i2c);
+        } else if (body.distance !== undefined) {
+          session.distanceSensors(body.distance);
         } else if (body.analog !== undefined) {
           session.analog(String(body.analog), body.volts === null ? null : Number(body.volts));
         } else if (body.temperature !== undefined) {
@@ -324,6 +329,9 @@ class Session {
       if (inputs.i2c !== undefined) {
         this.i2cDevices(inputs.i2c);
       }
+      if (inputs.distance !== undefined) {
+        this.distanceSensors(inputs.distance);
+      }
       for (const [pin, volts] of Object.entries(inputs.analog ?? {})) {
         this.analog(pin, volts === null ? null : Number(volts));
       }
@@ -357,6 +365,7 @@ class Session {
       }
       machine.setPinLinks(previous.linkGroups, { update: false }); // and so do pins joined through the circuit (resolved at power-on)
       machine.setI2cDevices(previous.i2cDevices, { update: false }); // and what is on the I2C bus
+      machine.keepDistanceSensors(previous.distanceSensors);
       // So do the analog inputs and the die temperature (TM4C123ADC keeps them across Reset()).
       for (const [index, adc] of previous.adc.entries()) {
         adc.inputMillivolts.forEach((mv, channel) => machine.adc[index].setAnalogInputMillivolts(channel, mv));
@@ -647,6 +656,23 @@ class Session {
     this.requireLive();
     this.machine.setI2cDevices(devices);
     this.broadcast({ type: "i2c-devices", devices, virtualTimeNs: String(Math.round(this.machine.nowNs())) });
+  }
+
+  /**
+   * The circuit's distance sensors: [{ id, trig, echo, powered, cm }], `trig` and `echo` the GPIOs that each pin
+   * reaches, `cm` the distance, or null with nothing in range (Machine.setDistanceSensors); [] is none.
+   */
+  distanceSensors(sensors) {
+    const pins = (list) => Array.isArray(list) && list.every((pin) => typeof pin === "string" && /^P[A-F][0-7]$/.test(pin));
+    const valid = Array.isArray(sensors) && sensors.length <= MAX_DISTANCE_SENSORS && new Set(sensors.map((sensor) => sensor?.id)).size === sensors.length
+      && sensors.every((sensor) => typeof sensor?.id === "string" && typeof sensor.powered === "boolean" && pins(sensor.trig) && pins(sensor.echo)
+        && (sensor.cm === null || (sensor.cm >= SONAR.minCm && sensor.cm <= SONAR.maxCm)));
+    if (!valid) {
+      throw Object.assign(new Error(`Invalid distance sensors: ${JSON.stringify(sensors)}`), { status: 400 });
+    }
+    this.requireLive();
+    this.machine.setDistanceSensors(sensors);
+    this.broadcast({ type: "distance-sensors", sensors, virtualTimeNs: String(Math.round(this.machine.nowNs())) });
   }
 
   /**

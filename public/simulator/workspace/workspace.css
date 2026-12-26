@@ -431,6 +431,62 @@
   .part-buzzer[data-sound="tone"] .buzzer-wave { animation: none; }
 }
 
+/* HC-SR04: a blue board with two silver cans behind a mesh, and its four pins. */
+.sonar-board {
+  fill: #1d5fa6;
+  stroke: #123f70;
+  stroke-width: 0.8;
+}
+
+.sonar-can {
+  fill: #c9ced4;
+  stroke: #7d858e;
+  stroke-width: 0.8;
+}
+
+.sonar-mesh {
+  fill: #33383e;
+  stroke: #8d959d;
+  stroke-width: 0.6;
+}
+
+.sonar-wire {
+  fill: none;
+  stroke: #6d757d;
+  stroke-width: 0.5;
+}
+
+.sonar-crystal {
+  fill: #d4d8dc;
+  stroke: #858d95;
+  stroke-width: 0.6;
+}
+
+.sonar-pad {
+  fill: #d8b24a;
+}
+
+.sonar-name,
+.sonar-pin,
+.sonar-letter {
+  fill: #f1f6fb;
+  font: 700 6px "Inter", "Segoe UI", sans-serif;
+}
+
+.sonar-name,
+.sonar-letter {
+  text-anchor: middle;
+}
+
+.part-value.sonar-value {
+  font-size: 9px;
+}
+
+.part-sonar[data-mode="wiring"] .sonar-value,
+.part-sonar[data-mode="short"] .sonar-value {
+  fill: #e3b341;
+}
+
 /* Servo: a blue case with a tab at each end, a white arm on its shaft and a scale round it, and the three wires of its plug. */
 .servo-case {
   fill: #2a63c8;
@@ -1281,6 +1337,13 @@
   gap: 3px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.selection-panel .check-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0;
 }
 
 .selection-panel .component-live {

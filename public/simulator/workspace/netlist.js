@@ -633,6 +633,58 @@ export function compileServos(diagram, catalog, inputs = { pressed: new Set() },
   };
 }
 
+/** The GPIOs on a net, and those behind resistors only: a net with a GPIO or a supply on it ends the way. */
+function gpiosReached(nets, member, diagram, catalog) {
+  const start = nets.strong.find(member);
+  const seen = new Set([start]);
+  const ways = [member];
+  const found = { direct: [], behind: [] };
+  while (ways.length) {
+    const here = ways.pop();
+    const { gpios, power, ground } = netDrivers(nets, here, diagram, catalog).strong;
+    const names = gpios.filter((name) => !name.includes(":"));
+    const first = nets.strong.find(here) === start;
+    found[first ? "direct" : "behind"].push(...names);
+    if (!first && (names.length || power || ground)) {
+      continue;
+    }
+    for (const [a, b] of nets.resistors) {
+      const [from, to] = [nets.strong.find(a), nets.strong.find(b)];
+      const next = from === nets.strong.find(here) ? b : to === nets.strong.find(here) ? a : null;
+      if (next !== null && !seen.has(nets.strong.find(next))) {
+        seen.add(nets.strong.find(next));
+        ways.push(next);
+      }
+    }
+  }
+  return found;
+}
+
+/**
+ * The circuit's distance sensors (D-063), as the engine takes them, and what is wrong at a wire:
+ * [{ id, trig, echo, powered, problem }], `trig` and `echo` the GPIOs that each pin reaches, through a series resistor
+ * or a divider too, and `problem` as compileServos() has it, or null.
+ */
+export function compileDistanceSensors(diagram, catalog, inputs = { pressed: new Set() }) {
+  const parts = diagram.parts.filter((part) => catalog[part.type].kind === "distance-sensor");
+  if (!parts.length) {
+    return [];
+  }
+  const nets = buildNets(diagram, catalog, inputs);
+  return parts.map((part) => {
+    const supply = servoSupply(nets, part, catalog[part.type].supply, diagram, catalog);
+    const reached = {};
+    let signal = null;
+    for (const pin of ["TRIG", "ECHO"]) {
+      const { direct, behind } = gpiosReached(nets, node(part.id, pin), diagram, catalog);
+      const [tied] = voltsAt(nets, node(part.id, pin), diagram, catalog);
+      reached[pin] = tied === undefined ? [...new Set([...direct, ...behind])].sort() : [];
+      signal ??= tied !== undefined ? { pin, why: "supply", at: tied === 0 ? "GND" : tied === 5 ? "5V" : `${tied}V` } : reached[pin].length ? null : { pin, why: "open", at: null };
+    }
+    return { id: part.id, trig: reached.TRIG, echo: reached.ECHO, powered: supply === null, problem: supply ?? signal };
+  });
+}
+
 /**
  * The lights of the parts marked `multiplexed` (a four-digit display, an LED matrix), or of
  * those that `followed` picks, worked out once per circuit so that they can be read on every

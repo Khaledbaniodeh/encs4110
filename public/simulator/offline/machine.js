@@ -7,8 +7,8 @@
  * of the core peripherals the Renode platform provides (NVIC, SysTick), with
  * the same register behavior and the same structured events
  * (docs/RUNTIME_EVENTS.md); and, only in this edition, UART0 with its serial
- * link to the terminal (uart.js), and I2C0 as the master of the devices wired
- * to PB2 and PB3.
+ * link to the terminal (uart.js), I2C0 as the master of the devices wired
+ * to PB2 and PB3, and the circuit's distance sensors (sonar.js).
  * Memory map as in simulator/renode/platforms: 256 KB flash at 0, 32 KB SRAM
  * at 0x20000000, named placeholders for the peripherals that exist on the
  * silicon but are not modeled.
@@ -23,6 +23,7 @@ import { Adc } from "./adc.js";
 import { FLASH_SIZE, RAM_BASE, RAM_SIZE } from "./cc/codegen.js";
 import { CorePeripherals } from "./core.js";
 import { QEI_PCTL, QEI_PINS, QuadratureEncoderInterface } from "./qei.js";
+import { DistanceSensor } from "./sonar.js";
 import { GeneralPurposeTimer } from "./timers.js";
 import { SerialPort, Uart } from "./uart.js";
 
@@ -97,6 +98,8 @@ export class Machine {
     this.linkGroups = [];
     /** What the circuit has on the I2C bus (setI2cDevices). */
     this.i2cDevices = [];
+    /** The circuit's distance sensors (setDistanceSensors). */
+    this.distanceSensors = [];
     this.gpio = Array.from({ length: 6 }, (_, port) => new GpioPort(this, port));
     this.core = new CorePeripherals(this);
     this.timers = Array.from({ length: 6 }, (_, index) => new GeneralPurposeTimer(this, index));
@@ -368,6 +371,69 @@ export class Machine {
         port.update();
       }
     }
+  }
+
+  /**
+   * The distance sensors of the circuit: [{ id, trig, echo, powered, cm }], `trig` and `echo` being the GPIOs
+   * that each pin reaches. A sensor that stays goes on with what it is doing.
+   */
+  setDistanceSensors(devices) {
+    const before = new Map(this.distanceSensors.map((sensor) => [sensor.device.id, sensor]));
+    this.connectSensors(devices.map((device) => {
+      const sensor = before.get(device.id);
+      sensor?.follow(device);
+      return sensor ?? new DistanceSensor(this, device);
+    }));
+    this.reschedule();
+    this.echoesChanged();
+    this.trigChanged(); // a wire may have moved
+  }
+
+  /** Takes over the sensors of the machine before an MCU reset: they are outside the MCU, and go on. */
+  keepDistanceSensors(sensors) {
+    for (const sensor of sensors) {
+      sensor.machine = this;
+    }
+    this.connectSensors(sensors);
+    this.driveEchoes();
+  }
+
+  connectSensors(sensors) {
+    this.timed = [...this.timed.filter((model) => !(model instanceof DistanceSensor)), ...sensors];
+    this.distanceSensors = sensors;
+    const trig = new Set(sensors.flatMap((sensor) => sensor.device.trig));
+    for (const port of this.gpio) {
+      port.trigPins = port.pinsOf(trig);
+    }
+  }
+
+  /** Puts each sensor's ECHO on its pins; returns the ports where that changed something. */
+  driveEchoes() {
+    const at = (level) => new Set(this.distanceSensors.filter(({ echo }) => echo === level).flatMap(({ device }) => device.echo));
+    const [high, low] = [at(true), at(false)];
+    return this.gpio.filter((port) => {
+      const before = [port.echoHigh, port.echoLow];
+      [port.echoHigh, port.echoLow] = [port.pinsOf(high), port.pinsOf(low)];
+      return before[0] !== port.echoHigh || before[1] !== port.echoLow;
+    });
+  }
+
+  echoesChanged() {
+    for (const port of this.driveEchoes()) {
+      port.update();
+    }
+  }
+
+  /** The level of a pin on a sensor's TRIG may have changed. */
+  trigChanged() {
+    for (const sensor of this.distanceSensors) {
+      sensor.trigger(sensor.device.trig.some((name) => this.gpio["ABCDEF".indexOf(name[1])].levels[Number(name[2])] === LEVEL.high));
+    }
+  }
+
+  /** The virtual time of the event being fired, else of the current instruction. */
+  eventNs() {
+    return this.firingNs ?? this.nowNs();
   }
 
   /** Called at the end of every run slice (Renode: the machine pauses after each step). */
@@ -1341,6 +1407,9 @@ class GpioPort {
     this.externalDriven = 0;
     this.externalLevel = 0;
     this.busPullUps = 0; // pins held HIGH by an I2C device's pull-up resistors (Machine.setI2cDevices)
+    this.trigPins = 0; // pins on a distance sensor's TRIG (Machine.setDistanceSensors)
+    this.echoHigh = 0; // and those that a sensor's ECHO drives HIGH, or LOW
+    this.echoLow = 0;
     // The pins this port's outputs drive, and their levels, as last resolved (for linked pins on other ports).
     this.drivenMask = 0;
     this.drivenBits = 0;
@@ -1528,6 +1597,11 @@ class GpioPort {
     this.update();
   }
 
+  /** This port's pins among `names` (a set of "PB5"), as bits. */
+  pinsOf(names) {
+    return [0, 1, 2, 3, 4, 5, 6, 7].reduce((pins, pin) => (names.has(`${this.prefix}${pin}`) ? pins | (1 << pin) : pins), 0);
+  }
+
   requireClock(offset, access, value) {
     if (this.clock) {
       return;
@@ -1684,7 +1758,9 @@ class GpioPort {
       let drive;
       const driven = this.drivenLevel(pin);
       const outputDriving = driven !== null;
-      const externalDriving = (this.externalDriven & bit) !== 0;
+      // A distance sensor's ECHO is an output: what else the circuit puts on the pin (a divider to GND) gives way.
+      const echoing = ((this.echoHigh | this.echoLow) & bit) !== 0;
+      const externalDriving = !echoing && (this.externalDriven & bit) !== 0;
       // What the pins linked to this one drive (setPinLinks): a pressed keypad key, for example.
       let linkedHigh = false;
       let linkedLow = false;
@@ -1694,8 +1770,8 @@ class GpioPort {
         linkedLow ||= linked === 0;
       }
       const own = driven === 1;
-      const high = (externalDriving && (this.externalLevel & bit) !== 0) || linkedHigh;
-      const low = (externalDriving && (this.externalLevel & bit) === 0) || linkedLow;
+      const high = (externalDriving && (this.externalLevel & bit) !== 0) || linkedHigh || (this.echoHigh & bit) !== 0;
+      const low = (externalDriving && (this.externalLevel & bit) === 0) || linkedLow || (this.echoLow & bit) !== 0;
       if (outputDriving) {
         drivenMask |= bit;
         drivenBits |= own ? bit : 0;
@@ -1711,7 +1787,7 @@ class GpioPort {
         drive = "conflict";
       } else if (high || low) {
         level = high ? LEVEL.high : LEVEL.low;
-        drive = "external";
+        drive = echoing ? "echo" : "external";
       } else if (this.busPullUps & bit) {
         level = LEVEL.high; // stronger than the chip's own pull resistors
         drive = "i2c-pull-up";
@@ -1747,6 +1823,9 @@ class GpioPort {
     this.inputValue = newInput;
     if (this.afsel & this.qeiPins || this.qeiSeen) {
       this.followQei();
+    }
+    if (this.trigPins) {
+      this.machine.trigChanged();
     }
     // Pins on other ports linked to an output that changed see the change now.
     const drivenChanged = (drivenMask ^ this.drivenMask) | ((drivenBits ^ this.drivenBits) & drivenMask);

@@ -16,6 +16,7 @@
  * the catalog can be imported (and validated) in Node.
  */
 import { BOARD_PART } from "../board/launchpad.js";
+import { SONAR, describeDistanceSensor, distanceOf } from "./distance-sensor.js";
 
 const G = 9.6; // 0.1 inch
 
@@ -470,6 +471,58 @@ const tmp36 = {
         <text x="${2 * G}" y="${3.15 * G}" class="pin-silk pin-small">OUT</text>
         <text x="${3 * G}" y="${3.15 * G}" class="pin-silk pin-small">GND</text>
       </g>`;
+  },
+};
+
+/*
+ * The HC-SR04, seen from the front as its data sheet shows it: a blue board with two silver cans, T sends the sound and
+ * R receives it, and four pins at the real 2.54 mm spacing, so that it plugs into a breadboard. The drawing is this library's own.
+ */
+const distanceSensor = {
+  title: "Distance sensor (HC-SR04)",
+  kind: "distance-sensor",
+  category: "Inputs",
+  status: "simulated",
+  needs: "distance", // the browser edition only (D-063)
+  idPrefix: "sonar",
+  description: "An ultrasonic sensor for distances from 2 cm to 400 cm. A HIGH pulse of at least 10 µs on TRIG starts a measurement. ECHO then goes HIGH for 58 µs for each cm. Wire VCC to 5V, GND to GND, TRIG to a pin that your code drives, and ECHO to a pin that it reads. Set the distance below, also while the program runs.",
+  size: { width: 17 * G, height: 9 * G },
+  defaultAttrs: { distance: SONAR.defaultCm },
+  pins: [
+    { name: "VCC", x: 7 * G, y: 9 * G, label: "VCC (supply: to 5V)" },
+    { name: "TRIG", x: 8 * G, y: 9 * G, label: "TRIG (a HIGH pulse of 10 µs starts a measurement)" },
+    { name: "ECHO", x: 9 * G, y: 9 * G, label: "ECHO (HIGH for 58 µs for each cm; it gives 5 V)" },
+    { name: "GND", x: 10 * G, y: 9 * G, label: "GND" },
+  ],
+  /** The data sheet: 4.5 V to 5.5 V. */
+  supply: Object.freeze({ minVolts: 4.5, maxVolts: 5.5 }),
+  render(part) {
+    const can = (x) => `
+        <circle cx="${x * G}" cy="${4 * G}" r="${3.25 * G}" class="sonar-can" /><circle cx="${x * G}" cy="${4 * G}" r="${2.55 * G}" class="sonar-mesh" />
+        ${[-1.5, -0.75, 0, 0.75, 1.5].map((at) => { const half = Math.sqrt(2.3 ** 2 - at ** 2); return `<path d="M${(x - half) * G} ${(4 + at) * G} H${(x + half) * G} M${(x + at) * G} ${(4 - half) * G} V${(4 + half) * G}" class="sonar-wire" />`; }).join("")}`;
+    const pins = distanceSensor.pins.map(({ name, x, y }) => `<line x1="${x}" y1="${7.5 * G}" x2="${x}" y2="${y}" class="lead" />` +
+      `<rect x="${x - 0.35 * G}" y="${7.3 * G}" width="${0.7 * G}" height="${0.7 * G}" class="sonar-pad" /><text transform="translate(${x + 0.27 * G} ${7.05 * G}) rotate(-90)" class="sonar-pin">${name}</text>`).join("");
+    return `
+      <g class="part-sonar" role="img" data-mode="idle" aria-label="Distance sensor ${escapeXml(part.id)}">
+        <rect x="0" y="0" width="${17 * G}" height="${8 * G}" rx="2" class="sonar-board" />
+        ${can(3.5)}${can(13.5)}
+        <rect x="${7.3 * G}" y="${0.7 * G}" width="${2.4 * G}" height="${1.1 * G}" rx="${0.55 * G}" class="sonar-crystal" />
+        <text x="${8.5 * G}" y="${2.95 * G}" class="sonar-name">HC-SR04</text>
+        <text x="${0.55 * G}" y="${7.55 * G}" class="sonar-letter">T</text><text x="${16.45 * G}" y="${7.55 * G}" class="sonar-letter">R</text>
+        ${pins}
+        <text x="${8.5 * G}" y="${-0.35 * G}" class="part-value sonar-value"></text>
+      </g>`;
+  },
+  /** `state.sonar`: { mode, text } (describeDistanceSensor()). */
+  update(body, part, state = {}) {
+    const { mode, text } = state.sonar ?? describeDistanceSensor(distanceOf(part), null);
+    const value = body.querySelector(".sonar-value");
+    const group = body.querySelector(".part-sonar");
+    if (group.dataset.mode !== mode || value.textContent !== text) {
+      group.dataset.mode = mode;
+      group.setAttribute("aria-label", `Distance sensor ${part.id}: ${text}`);
+      value.textContent = text;
+    }
   },
 };
 
@@ -1497,6 +1550,7 @@ export const CATALOG = Object.freeze({
   "rotary-encoder": encoder,
   ldr: photoresistor,
   tmp36,
+  "hc-sr04": distanceSensor,
   keypad,
   "seven-segment": sevenSegment,
   "seven-segment-4": fourDigitSegment,
@@ -1515,7 +1569,7 @@ export const CATALOG = Object.freeze({
 });
 
 /** Parts offered in the library panel, in display order. */
-export const LIBRARY = Object.freeze(["led", "rgb-led", "buzzer", "resistor", "pushbutton", "potentiometer", "joystick", "rotary-encoder", "dip-switch-8", "keypad", "ldr", "tmp36", "lcd1602", "lcd1602-i2c", "seven-segment", "seven-segment-4", "led-matrix-8x8", "dc-motor", "l293d", "servo", "logic-analyzer"]);
+export const LIBRARY = Object.freeze(["led", "rgb-led", "buzzer", "resistor", "pushbutton", "potentiometer", "joystick", "rotary-encoder", "dip-switch-8", "keypad", "ldr", "tmp36", "hc-sr04", "lcd1602", "lcd1602-i2c", "seven-segment", "seven-segment-4", "led-matrix-8x8", "dc-motor", "l293d", "servo", "logic-analyzer"]);
 
 /** Library groups, in display order; every library part declares one of them as its category. */
 export const LIBRARY_CATEGORIES = Object.freeze(["Outputs", "Inputs", "Passive", "Displays", "Motors", "Instruments"]);

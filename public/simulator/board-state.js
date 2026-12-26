@@ -114,6 +114,7 @@ export function describePin(state, pinId) {
     "pull-down": "internal pull-down",
     external: "external (switch)",
     "i2c-pull-up": "pull-up on the I2C device",
+    echo: "ECHO of the distance sensor",
     conflict: "output vs external",
     none: "not driven",
   }[pin.drive] ?? pin.drive;

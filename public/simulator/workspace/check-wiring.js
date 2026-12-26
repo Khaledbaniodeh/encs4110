@@ -1,7 +1,7 @@
 /*
  * "Check wiring" for the parts of the labs: an LED (check-led.js), the LCD1602 of
- * Lab 8 and its I2C version, the potentiometer and the TMP36 of Lab 9, and a
- * pushbutton. Each check names one wire that is wrong or missing and one next
+ * Lab 8 and its I2C version, the potentiometer and the TMP36 of Lab 9, a
+ * pushbutton, and the HC-SR04 distance sensor. Each check names one wire that is wrong or missing and one next
  * step, in the order a student can fix things in: the supply, the signal wires,
  * then what the running program does with the pins.
  *
@@ -15,6 +15,7 @@
 import { ANALOG_INPUTS, describePin } from "../board-state.js";
 import { besideText, boardPin, checkLed, groupOf, holeName, looseEnd, nearestBoardPin, nearestSupply, reach, wireBeside } from "./check-led.js";
 import { findPart, splitEndpoint } from "./diagram.js";
+import { formatSpan } from "./distance-sensor.js";
 import { bindI2cLcd, bindLcd, contrastOf, formatI2cAddress } from "./lcd.js";
 import { pluggedPins } from "./netlist.js";
 
@@ -32,6 +33,7 @@ const SUPPLY_PINS = Object.freeze({
   lcd1602: { VSS: "GND", VDD: "+", A: "+", K: "GND" },
   "lcd1602-i2c": { GND: "GND", VCC: "+" },
   tmp36: { VS: "+", GND: "GND" },
+  "distance-sensor": { VCC: "+", GND: "GND" },
 });
 
 const gpioOfInput = (input) => Object.keys(ANALOG_INPUTS).find((gpio) => `AIN${ANALOG_INPUTS[gpio]}` === input);
@@ -676,7 +678,82 @@ function checkButton(diagram, catalog, id, context) {
   }
 }
 
-const CHECKS = Object.freeze({ led: checkLed, lcd1602: checkLcd, "lcd1602-i2c": checkI2cLcd, potentiometer: checkPotentiometer, tmp36: checkTmp36, pushbutton: checkButton });
+/* --- The HC-SR04 distance sensor --------------------------------------------------- */
+
+/** "All GPIO signals are 5-V tolerant when configured as inputs except for PD4, PD5, PB0 and PB1, which are limited to 3.6 V" (TM4C123GH6PM data sheet, page 649). */
+const NOT_5V_TOLERANT = Object.freeze(["PB0", "PB1", "PD4", "PD5"]);
+/** Pins to suggest: nothing on the board uses them, and they take 5 V. */
+const TRIG_PINS = Object.freeze(["PA4", "PA5", "PA6", "PA7", "PE1", "PE2"]);
+const ECHO_PINS = Object.freeze(["PC4", "PC5", "PC6", "PC7", "PE4", "PE5"]);
+
+function checkDistanceSensor(diagram, catalog, id, context) {
+  const b = bench(diagram, catalog, id, context);
+  const { live, pinStates, distance } = context;
+  const taken = new Set(diagram.connections.flatMap(([from, to]) => [from, to])
+    .map((end) => { const { partId, pin } = splitEndpoint(end); const type = catalog[findPart(diagram, partId).type]; return type.kind === "board" ? type.role(pin)?.gpio : null; }));
+  const free = (pins) => pins.find((gpio) => !taken.has(gpio)) ?? pins[0];
+  const goal = (pin) => (from) => b.gpioNear(free(pin === "TRIG" ? TRIG_PINS : ECHO_PINS), from);
+  const why = { TRIG: "TRIG starts each measurement: it needs a GPIO pin that your code drives.", ECHO: "ECHO gives the result: it needs a GPIO pin that your code reads." };
+  const fault = b.reversed("VCC", "GND", "On the bench this can destroy the sensor: unplug it at once.")
+    ?? b.oneHoleOff({ GND: toGround, VCC: toPower, TRIG: toGpio, ECHO: toGpio })
+    ?? b.supplyFault("GND", ["GND"], "GND is the sensor's ground.")
+    ?? b.supplyFault("VCC", ["5V"], "The sensor works with 5 V (4.5 V to 5.5 V).");
+  if (fault) {
+    return fault;
+  }
+  const pins = {};
+  for (const pin of ["TRIG", "ECHO"]) {
+    const { gpios, supplies, found } = b.net(pin);
+    if (supplies.length) {
+      return b.misplaced(pin, b.culprit(pin, supplies[0]), goal(pin), `${pin} is on ${supplies[0].net}`, why[pin]);
+    }
+    // A resistor on the way, or a divider, is fine.
+    const entry = gpios[0] ?? b.netThrough(pin).gpios[0];
+    if (!entry) {
+      return b.missing(pin, goal(pin), found.some(({ wires }) => wires.length) ? `${pin} does not reach a GPIO pin` : `${pin} is not connected`, why[pin]);
+    }
+    pins[pin] = { ...entry, direct: gpios.length > 0 };
+  }
+  const [trig, echo] = [pins.TRIG.gpio, pins.ECHO.gpio];
+  if (trig === echo) {
+    return b.misplaced("ECHO", { wire: pins.ECHO.wires.at(-1), from: pins.ECHO.at }, goal("ECHO"), `TRIG and ECHO are on one pin, ${echo}`, "Your code drives one and reads the other, so each needs a pin of its own.");
+  }
+  if (pins.ECHO.direct && NOT_5V_TOLERANT.includes(echo)) {
+    return b.misplaced("ECHO", { wire: pins.ECHO.wires.at(-1), from: pins.ECHO.at }, goal("ECHO"), `ECHO is on ${echo}`,
+      `ECHO gives 5 V, but ${echo} takes only 3.6 V (as do ${list(NOT_5V_TOLERANT.filter((gpio) => gpio !== echo))}), so on the bench this can damage the board.`, ", and use that pin in your code");
+  }
+  const all = ["VCC", "GND", "TRIG", "ECHO"];
+  const wires = [...pins.TRIG.wires, ...pins.ECHO.wires];
+  const shown = (tone) => { const path = b.path(all, tone); return { ...path, wires: [...path.wires, ...wires] }; };
+  if (!distance) {
+    return b.problem("The wiring is complete", "This edition has no distance sensor, so nothing is measured.", "Use the browser edition for this part.", { status: "waiting", ...shown("path") });
+  }
+  if (!live.ok) {
+    return b.problem("The wiring is complete", `TRIG is on ${trig} and ECHO on ${echo}: your code has to use the same pins. No live reading: ${live.reason}.`, live.next, { status: "waiting", ...shown("path") });
+  }
+  const isOutput = (gpio) => ["output", "conflict"].includes(pinStates[gpio]?.drive);
+  if (isOutput(echo) && !isOutput(trig)) {
+    return b.swapped("TRIG", "ECHO", [pins.TRIG, pins.ECHO].map(({ wires: own, at }) => ({ wire: own.at(-1), from: at })), "TRIG and ECHO are swapped",
+      `Your code drives ${echo}, which is on ECHO, and not ${trig}, which is on TRIG.${halted(live)}`, `Swap the two marked wires at ${b.place(pins.TRIG.at)} and ${b.place(pins.ECHO.at)}.`);
+  }
+  if (!isOutput(trig)) {
+    return b.problem(`The wiring is complete, but ${trig} is not an output`, `Your code has to drive ${trig} to start a measurement.${halted(live)}`, makeOutput(trig), { status: "pin", ...b.path(["TRIG"], "problem") });
+  }
+  if (isOutput(echo)) {
+    return b.problem(`${echo} is an output in your code`, `It drives against ECHO of ${id}.${halted(live)}`, `In your code, clear bit ${echo[2]} in GPIO${echo[1]}->DIR.`, { status: "pin", ...b.path(["ECHO"], "problem") });
+  }
+  const { measured, short } = distance;
+  if (short && !(Number(measured?.virtualTimeNs) > Number(short.virtualTimeNs))) {
+    return b.problem("The wiring is complete, but the pulse on TRIG is too short", `It was HIGH for ${formatSpan(short.pulseNs)}, and the sensor needs at least 10 µs.${halted(live)}`,
+      `In your code, keep ${trig} HIGH for at least 10 µs.`, { status: "pin", ...b.path(["TRIG"], "path") });
+  }
+  if (!measured) {
+    return b.problem("The wiring is complete, but nothing has been measured yet", `No complete pulse has come on TRIG in this run.${halted(live)}`, `In your code, set ${trig} HIGH for at least 10 µs, then LOW.`, { status: "pin", ...shown("path") });
+  }
+  return b.problem(`${id} works`, `${measured.cm === null ? "Nothing was in range" : `It measured ${measured.cm} cm`}: ECHO was HIGH for ${formatSpan(measured.echoNs)} on ${echo}.${halted(live)}`, "Nothing to fix.", { status: "ok", ...shown("ok") });
+}
+
+const CHECKS = Object.freeze({ led: checkLed, lcd1602: checkLcd, "lcd1602-i2c": checkI2cLcd, potentiometer: checkPotentiometer, tmp36: checkTmp36, pushbutton: checkButton, "distance-sensor": checkDistanceSensor });
 
 /** Whether "Check wiring" knows this kind of part. */
 export const canCheckWiring = (kind) => Object.hasOwn(CHECKS, kind);
@@ -688,6 +765,7 @@ export const canCheckWiring = (kind) => Object.hasOwn(CHECKS, kind);
  *   evidence      the run so far (RunEvidence)
  *   lcd           the LCD's snapshot() with `rewired` (its wiring changed since the program started), or null
  *   i2c           whether this edition models I2C0
+ *   distance      the sensor's last event of each result in this run: { measured, short, early } or {}; null in an edition without it
  * @returns the shape of checkLed(); `status` "ok" is a part that works
  */
 export function checkWiring(diagram, catalog, id, context) {
